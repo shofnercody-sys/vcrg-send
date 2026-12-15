@@ -316,7 +316,6 @@
                     <span id="f-pick-text">Add photos</span>
                   </label>
                   <ul class="file-list" id="f-list"></ul>
-                  <div id="f-slots" hidden></div>
                 </div>
                 <div class="field">
                   <label for="f-calls">Phone call notes <span class="opt">(optional)</span></label>
@@ -374,7 +373,7 @@
         <h2 id="terms-h">Payment terms</h2>
         <p>Only solicitations related to your pre-foreclosure qualify. A piece is &ldquo;new&rdquo; if Veridata Compliance Research Group (&ldquo;VCRG&rdquo;) has not already received the same mailer, message or call script. Duplicates and repeats are not paid, and VCRG decides which pieces qualify. VCRG may change or stop payments at any time; qualifying pieces received before then are still paid.</p>
       </div>
-      <!-- [REVIEW WITH ATTORNEY] Submissions are stored privately by our upload service (Vercel) and, as a backup, may be delivered by email via FormSubmit (formsubmit.co). Confirm scope of "don't sell" (payment details only vs. all personal info) and any CCPA disclosures. -->
+      <!-- [REVIEW WITH ATTORNEY] Submissions are stored privately by our upload service (Vercel) and, as a backup, may be delivered by email via Resend (resend.com). Confirm scope of "don't sell" (payment details only vs. all personal info) and any CCPA disclosures. -->
       <div id="privacy">
         <p class="eyebrow">Privacy</p>
         <h2 id="privacy-h">Privacy notice</h2>
@@ -425,10 +424,9 @@
 (function () {
   var form = document.getElementById('vcrg-form');
   if (!form) return;
-  var MAX_FILES = 10, MAX_TOTAL = 9.5 * 1024 * 1024, MAX_DIM = 1800;
+  var MAX_FILES = 10, MAX_DIM = 1800;
   var picker = document.getElementById('f-photos');
   var list = document.getElementById('f-list');
-  var slots = document.getElementById('f-slots');
   var err = document.getElementById('f-err');
   var btn = document.getElementById('f-submit');
   var btnLabel = btn.textContent;
@@ -549,7 +547,7 @@
   form.addEventListener('input', function () {
     try { var o = {}; SAVE_IDS.forEach(function (id) { o[id] = document.getElementById(id).value; }); localStorage.setItem(SAVE_KEY, JSON.stringify(o)); } catch (e) {}
   });
-  function clearSaved() { try { localStorage.removeItem(SAVE_KEY); } catch (e) {} }
+  function clearSaved() { try { localStorage.removeItem(SAVE_KEY); localStorage.removeItem('vcrg-pending-id'); } catch (e) {} }
   var sending = false;
   window.addEventListener('beforeunload', function (e) { if (sending) { e.preventDefault(); e.returnValue = ''; return ''; } });
   var statusEl = document.getElementById('f-status');
@@ -557,9 +555,9 @@
 
   // ---- Sending ----
   // 1st choice: our own upload service (stores photos + details, retries on hiccups).
-  // 2nd choice: FormSubmit email (the original method), used only if our service can't be reached.
+  // If storage is down, that service emails the entry instead. If it can't be reached at all, everything
+  // stays on screen so the person can tap Send again.
   var API = /^(localhost|127\.0\.0\.1)$/.test(location.hostname) ? 'http://localhost:3210' : 'https://vcrg-upload.vercel.app';
-  var NOTIFY = 'https://formsubmit.co/ajax/cody@quickleadsllc.org';
   var API_MAX_FILE = 4300000;
 
   function newId() {
@@ -571,7 +569,13 @@
     var ctl = window.AbortController ? new AbortController() : null;
     if (ctl) opts.signal = ctl.signal;
     var t = setTimeout(function () { if (ctl) ctl.abort(); }, ms);
-    return fetch(url, opts).then(function (r) { clearTimeout(t); return r; }, function (e) { clearTimeout(t); throw e; });
+    // Read the reply inside the time limit too, so a stalled reply can't leave the page stuck.
+    return fetch(url, opts).then(function (r) {
+      return r.text().then(function (txt) {
+        clearTimeout(t);
+        return { ok: r.ok, status: r.status, json: function () { return Promise.resolve(JSON.parse(txt || '{}')); } };
+      });
+    }).catch(function (e) { clearTimeout(t); throw e; });
   }
   // Retry network errors and 5xx/429 up to 4 tries; give up immediately on 4xx (bad input).
   function withRetry(fn) {
@@ -581,7 +585,7 @@
       if (i > 0) status('Connection hiccup. Trying again (' + (i + 1) + ' of ' + delays.length + '). Please keep this screen open.');
       return wait(delays[i]).then(fn).then(function (r) {
         if (r.ok) return r.json();
-        if (r.status >= 400 && r.status < 500 && r.status !== 408 && r.status !== 429) { var e = new Error('rejected ' + r.status); e.fatal = true; throw e; }
+        if (r.status >= 400 && r.status < 500 && r.status !== 408 && r.status !== 429) { var e = new Error('rejected ' + r.status); e.fatal = true; e.status = r.status; throw e; }
         throw new Error('status ' + r.status);
       }).catch(function (e) {
         if (e.fatal || ++i >= delays.length) throw e;
@@ -592,8 +596,14 @@
   }
   function val(id) { return document.getElementById(id).value.trim(); }
 
+  // Same id until it succeeds, so tapping Send again updates the entry instead of adding a second one.
+  var ID_KEY = 'vcrg-pending-id';
+  var pendingId = null;
+  try { var pid = JSON.parse(localStorage.getItem(ID_KEY) || 'null'); if (pid && Date.now() - pid.t < 86400000) pendingId = pid.id; } catch (e) {}
+  function keepId(id) { try { localStorage.setItem(ID_KEY, JSON.stringify({ id: id, t: Date.now() })); } catch (e) {} }
   function sendViaApi(small) {
-    var id = newId(), uploaded = [], n = small.length;
+    var id = pendingId || (pendingId = newId()); keepId(id);
+    var uploaded = [], n = small.length;
     var chain = Promise.resolve();
     small.forEach(function (f, i) {
       chain = chain.then(function () {
@@ -602,7 +612,7 @@
           return fetchTimeout(API + '/api/upload', {
             method: 'POST', body: f,
             headers: { 'Content-Type': f.type || 'application/octet-stream', 'X-Sub-Id': id, 'X-File-Index': String(i + 1), 'X-File-Name': encodeURIComponent(f.name || ('photo-' + (i + 1))) }
-          }, Math.max(60000, Math.round(f.size / 25)));
+          }, 55000 + Math.round(f.size / 25));
         }).then(function (j) { status('Sending can take a minute. Please keep this screen open until you see \u201cThank you.\u201d'); uploaded.push({ pathname: j.pathname, name: f.name, size: j.size }); });
       });
     });
@@ -614,24 +624,9 @@
         files: uploaded, page: location.pathname, _honey: (form.querySelector('[name=_honey]') || {}).value || ''
       };
       return withRetry(function () {
-        return fetchTimeout(API + '/api/submit', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }, 30000);
+        return fetchTimeout(API + '/api/submit', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }, 40000);
       }).then(function (j) { return { ref: j.ref, body: body }; });
     });
-  }
-
-  function notifyByEmail(res) {
-    // Best effort only: a short email so new uploads show up in the inbox. No personal details; the data is saved privately.
-    try {
-      var fd = new URLSearchParams();
-      fd.append('_subject', 'New VCRG upload (' + res.ref + ')');
-      fd.append('_template', 'table');
-      fd.append('Ref', res.ref);
-      fd.append('Photos', String(res.body.files.length));
-      fd.append('Call notes included', res.body.callNotes ? 'Yes' : 'No');
-      fd.append('View all uploads', API + '/admin');
-      var p = fetch(NOTIFY, { method: 'POST', keepalive: true, headers: { 'Accept': 'application/json' }, body: fd }).catch(function () {});
-      return Promise.race([p, wait(1500)]);
-    } catch (e) { return Promise.resolve(); }
   }
 
   function thanksUrl(ref) {
@@ -639,30 +634,12 @@
     return ref ? u + (u.indexOf('?') < 0 ? '?' : '&') + 'ref=' + encodeURIComponent(ref) : u;
   }
 
-  function sendViaFormSubmit(small) {
-    var sizes = canAssign ? small : Array.prototype.slice.call(picker.files || []);
-    var total = sizes.reduce(function (t, f) { return t + f.size; }, 0);
-    if (total > MAX_TOTAL) {
-      resetBtn();
-      var big = small.filter(function (f) { return f.size > API_MAX_FILE; }).map(function (f) { return f.name || 'one file'; });
-      showErr(big.length
-        ? 'This file is too large to upload: ' + big.join(', ') + '. Please remove it and send the rest, or take a photo of it with your camera instead.'
-        : 'These photos are too large to send together. Please remove a few and send them in a second form.');
-      return;
-    }
-    if (canAssign) {
-      slots.innerHTML = '';
-      small.forEach(function (f, i) {
-        var inp = document.createElement('input');
-        inp.type = 'file'; inp.name = 'Photo ' + (i + 1);
-        var dt = new DataTransfer(); dt.items.add(f); inp.files = dt.files;
-        slots.appendChild(inp);
-      });
-    }
-    btn.textContent = 'Sending... please wait';
-    status('Sending another way. You may briefly see a page from our form provider, FormSubmit, asking you to tick “I’m not a robot.”');
-    sending = false;
-    HTMLFormElement.prototype.submit.call(form);
+  function tooBig(small) {
+    var big = small.filter(function (f) { return f.size > API_MAX_FILE; }).map(function (f) { return f.name || 'one file'; });
+    if (!big.length) return false;
+    resetBtn();
+    showErr('This file is too large to upload: ' + big.join(', ') + '. Please remove it and send the rest, or take a photo of it with your camera instead.');
+    return true;
   }
 
   form.addEventListener('submit', function (e) {
@@ -681,22 +658,24 @@
 
     btn.disabled = true; btn.textContent = 'Preparing your photos...'; sending = true;
     shrinkAll(files).then(function (small) {
-      var tooBigForApi = small.some(function (f) { return f.size > API_MAX_FILE; });
-      if (!window.fetch || tooBigForApi) return sendViaFormSubmit(small);
+      if (tooBig(small)) return;
       return sendViaApi(small).then(function (res) {
         btn.textContent = 'Sent!';
-        sending = false; clearSaved();
+        sending = false; clearSaved(); pendingId = null;
         try { form.reset(); files = []; render(); } catch (e) {}
-        return notifyByEmail(res).then(function () { location.href = thanksUrl(res.ref); });
-      }, function () {
+        location.href = thanksUrl(res.ref);
+      }, function (e) {
         if (navigator.onLine === false) {
           // No signal: keep everything on screen so they can simply tap Send again.
           resetBtn();
           showErr('No internet connection right now. Your answers and photos are still here. Tap \u201cSend my submission\u201d again when you have signal.');
           return;
         }
-        // Our service could not take it (down, or refused a file): send it the backup way instead.
-        sendViaFormSubmit(small);
+        // Keep everything on screen. Nothing is lost, and Send can be tapped again.
+        resetBtn();
+        status('Sending can take a minute. Please keep this screen open until you see \u201cThank you.\u201d');
+        if (e && e.status === 415) { showErr('One of your files is not a photo or PDF. Please remove it, then tap \u201cSend my submission\u201d again.'); return; }
+        showErr('We could not send this yet. Your answers and photos are still here. Please wait a minute and tap \u201cSend my submission\u201d again, or email your photos to ashlee@veridatacompliance.org.');
       });
     }).catch(function () {
       sending = false; resetBtn();
